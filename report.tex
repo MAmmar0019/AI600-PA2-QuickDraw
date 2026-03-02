@@ -1,0 +1,355 @@
+ \documentclass[11pt,a4paper]{article}
+ 
+ % Packages
+ \usepackage[margin=1in]{geometry}
+ \usepackage{amsmath,amssymb}
+ \usepackage{graphicx}
+ \usepackage{booktabs}
+ \usepackage{hyperref}
+ \usepackage{enumitem}
+ 
+ \title{AI600 -- Assignment 2: Quick, Draw!\\
+ \large MLP Architectures, Width vs Depth, and Generalization}
+ \author{Muhammad Ammar \\ Roll Number: 25280019}
+ \date{\today}
+ 
+ \begin{document}
+ \maketitle
+ 
+\section*{Code Repository and AI Policy Note}
+
+All programming-related components for this assignment are available in a public GitHub repository (link to be provided on the first page of the submitted report as required by the course). The notebooks include the Pancake, Tower, and Champion experiments as well as the final inference script for leaderboard submission.
+
+I used a generative AI assistant as a coding and analysis partner for this assignment. The assistant helped with organizing experiments (e.g., creating variant notebooks from a baseline, wiring up training harnesses), tuning hyperparameters (dropout, scheduler, label smoothing, weight decay), and drafting the text of this report based on my code and results. I reviewed, ran, and adjusted all generated code and explanations to ensure they matched the assignment constraints and my own understanding.
+
+ \begin{abstract}
+ In this assignment we tackle a 15-class subset of the Quick, Draw! doodle dataset using only Multi-Layer Perceptrons (MLPs), under a strict budget of at most 3M parameters and 40 training epochs. We begin by exploring two canonical baselines: a very wide ``Pancake'' network and a deeper, narrower ``Tower'' network, to study the trade-off between width and depth. We then design a stronger Champion model based on a residual MLP with SiLU activations, tuned dropout, weight decay, label smoothing, and data augmentation (mixup and input noise). Our experiments show that the residual Champion achieves a validation accuracy of around 80.3\%, significantly outperforming both Pancake and Tower while remaining within the parameter and epoch limits. We further analyze width vs depth in light of the Universal Approximation Theorem, and examine confusion matrices to distinguish between model limitations and intrinsic ambiguity in Quick, Draw! doodles.
+ \end{abstract}
+ 
+ \section{Problem Setup and Dataset}
+ 
+ The assignment uses a 15-class subset of the Quick, Draw! doodle dataset. Each example is a $28 \times 28$ grayscale sketch drawn by a human in under 20 seconds, flattened to a 784-dimensional vector.
+ 
+ \begin{itemize}[leftmargin=*]
+   \item \textbf{Input:} $28 \times 28$ grayscale bitmaps, flattened to 784 features and normalized to $[0, 1]$.
+   \item \textbf{Labels:} 15 object categories (e.g., apple, cookie, donut, pizza, rabbit, t-shirt, wheel, etc.).
+   \item \textbf{Split:} We load the provided \texttt{quickdraw\_train.npz} and split it into 90\% train / 10\% validation (roughly 54k / 6k samples) using \texttt{random\_split}. The hidden test set \texttt{quickdraw\_test.npz} is used only for leaderboard submissions.
+ \end{itemize}
+ 
+ The constraints from the PDF are:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Only MLPs are allowed (no CNNs).
+   \item The Champion model must have at most 3M parameters and be trained for at most 40 epochs.
+   \item The leaderboard score rewards both test accuracy and efficiency (fewer parameters / fewer epochs).
+ \end{itemize}
+ 
+ All of our models respect these constraints. We flatten images, normalize them, and feed them into fully-connected networks.
+ 
+ \section{Architectures and Training Setup}
+ 
+ \subsection{Part A: Pancake (Width Focus)}
+ 
+ \subsubsection{Architecture}
+ 
+ For Part A, the goal was to test whether ``raw memorization power'' in a very wide shallow network is sufficient for Quick, Draw!. We implemented a Pancake MLP using a shared \texttt{MLP} class:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Hidden layers: 1 wide hidden layer (effectively a ``pancake'').
+   \item Example configuration: input 784, hidden 2048 neurons, output 15 classes.
+   \item Activation: GELU (via \texttt{activation='gelu'}).
+   \item Regularization: dropout (moderate rate) after the hidden layer and weight decay via AdamW.
+   \item Batch normalization: applied to the hidden representation.
+ \end{itemize}
+ 
+ This yields a model with roughly 1.6M parameters, comfortably below the 3M limit.
+ 
+ \subsubsection{Training setup}
+ 
+ Across all models we tried to keep training settings as consistent as possible:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Optimizer: AdamW with base learning rate $1 \times 10^{-3}$.
+   \item Scheduler: OneCycleLR for 40 epochs, with peak learning rate $3 \times 10^{-3}$ and cosine annealing.
+   \item Augmentation and regularization inside the training loop:
+     \begin{itemize}
+       \item Mixup with \texttt{mixup\_alpha = 0.15}.
+       \item Input Gaussian noise with standard deviation \texttt{noise\_std = 0.04}.
+       \item Label smoothing with \texttt{label\_smoothing = 0.08}.
+       \item Gradient clipping with maximum norm 1.0.
+     \end{itemize}
+ \end{itemize}
+ 
+ These mechanisms are implemented in shared \texttt{run\_experiment} and \texttt{train\_one\_epoch} helpers.
+ 
+ \subsubsection{Results}
+ 
+ On the 90/10 train/validation split:
+ 
+\begin{itemize}[leftmargin=*]
+  \item Pancake best validation accuracy: approximately 77.65\% (0.7765).
+  \item Training accuracy: noticeably higher than validation, indicating clear overfitting.
+\end{itemize}
+ 
+The Pancake model does learn a useful decision boundary and reaches decent accuracy, but it overfits more than deeper architectures with similar or fewer parameters. A single very wide layer is not the most effective way to use our parameter budget on this task.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\textwidth]{pancake_curves.png}
+  \caption{Training and validation accuracy/loss for the Pancake model.}
+  \label{fig:pancake_curves}
+\end{figure}
+ 
+ \subsection{Part B: Tower (Depth Focus)}
+ 
+ \subsubsection{Architecture}
+ 
+ For Part B, we focused on depth over width. The Tower is a deeper but narrower network:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Hidden layers: 5 or more narrow layers (e.g., 6 layers of 256 units).
+   \item Example configuration: input 784, hidden layers $[256, 256, 256, 256, 256, 256]$, output 15.
+   \item Activation: GELU.
+   \item Regularization: dropout applied after each hidden layer, and batch normalization on each hidden layer (as encouraged by the assignment).
+   \item Parameters: roughly 0.5--0.6M, significantly smaller than the Pancake.
+ \end{itemize}
+ 
+ The idea was to see if a deeper, more hierarchical representation with fewer parameters could match or outperform the wide shallow model.
+ 
+ \subsubsection{Training setup}
+ 
+ We used the same training harness:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item AdamW + OneCycleLR for 40 epochs.
+   \item Mixup (0.15), noise (0.04), label smoothing (0.08).
+   \item Gradient clipping with max norm 1.0.
+ \end{itemize}
+ 
+ \subsubsection{Results}
+ 
+ On the same 90/10 split:
+ 
+\begin{itemize}[leftmargin=*]
+  \item Tower best validation accuracy: approximately 77.00\% (0.7700).
+  \item Training accuracy: similar or slightly lower than Pancake, but with a smaller gap between training and validation accuracy.
+\end{itemize}
+ 
+Even though the Tower has fewer parameters than the Pancake, its validation accuracy is in the same ballpark. This supports the idea that deeper networks can be more parameter-efficient: they can reach similar expressiveness with fewer parameters by building a hierarchy of features. However, both Pancake and Tower fall short of our best Champion model.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\textwidth]{tower_curves.png}
+  \caption{Training and validation accuracy/loss for the Tower model.}
+  \label{fig:tower_curves}
+\end{figure}
+ 
+ \subsection{Shared Training Settings}
+ 
+ All models (Pancake, Tower, and Champion) share the following core settings:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Optimizer: AdamW with $lr = 1 \times 10^{-3}$.
+   \item Scheduler: OneCycleLR with peak learning rate $3 \times 10^{-3}$, warmup ratio 0.25, cosine annealing.
+   \item Batch size: 128.
+   \item Training-time augmentation: mixup 0.15, input noise 0.04.
+   \item Regularization: label smoothing 0.08, dropout, weight decay 1.2e-3, gradient clipping.
+ \end{itemize}
+ 
+ \section{Champion Model (Part C)}
+ 
+ \subsection{Architecture and Hyperparameters}
+ 
+ The Champion is an \texttt{MLPResidual} network that combines depth, width, and residual connections to improve gradient flow and generalization.
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Hidden sizes: $[896, 640, 448, 256, 128]$.
+   \item Output: 15 classes.
+   \item Activation: SiLU (Swish).
+   \item Normalization: BatchNorm in each linear sub-layer inside residual blocks.
+   \item Dropout: 0.42 applied inside blocks.
+   \item Parameter count: approximately 2.44M (well under the 3M limit).
+ \end{itemize}
+ 
+ Each residual block takes the input, applies two linear + BatchNorm + activation steps with dropout, and adds a projected skip connection. This improves gradient flow and stabilizes training in a fairly deep MLP.
+ 
+ The final Champion training configuration is:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Epochs: 40.
+   \item Optimizer: AdamW with $lr = 1 \times 10^{-3}$, weight decay $1.2 \times 10^{-3}$.
+   \item Scheduler: OneCycleLR with peak LR $3 \times 10^{-3}$ and warmup 25\%.
+   \item Dropout: 0.42.
+   \item Mixup: \texttt{mixup\_alpha = 0.15}.
+   \item Input noise: \texttt{noise\_std = 0.04}.
+   \item Label smoothing: 0.08.
+   \item Gradient clipping: max norm 1.0.
+ \end{itemize}
+ 
+ \subsection{Results and Comparison}
+ 
+ On the 90/10 train/validation split:
+ 
+\begin{itemize}[leftmargin=*]
+  \item Champion best validation accuracy: approximately 80.63\% (0.8063).
+  \item Training accuracy reaches the low 90s, with a smaller train--validation gap than earlier models.
+\end{itemize}
+ 
+ Compared to Pancake and Tower:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Champion improves validation accuracy by roughly 3--4 percentage points.
+   \item Champion uses the parameter budget more effectively than an unstructured 3M-parameter MLP.
+ \end{itemize}
+ 
+We additionally trained a full-train version (using all labeled training data without a 90/10 split) and ran inference on the hidden test set for leaderboard submission.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\textwidth]{champion_curves.png}
+  \caption{Training and validation accuracy/loss for the Champion model.}
+  \label{fig:champion_curves}
+\end{figure}
+ 
+ \subsection{Ablation Studies and Variants}
+ 
+ We ran controlled variants where only one aspect was changed relative to the baseline Champion:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item \textbf{Activation:} SiLU vs GELU. SiLU consistently gave about +1 percentage point validation accuracy over GELU.
+   \item \textbf{Dropout:} 0.35, 0.38, 0.42. The 0.42 setting produced the best validation accuracy; 0.35 and 0.38 were slightly worse or comparable to the baseline.
+   \item \textbf{Batch size:} 128 vs 256. Batch size 256 behaved similarly but did not clearly outperform 128.
+   \item \textbf{OneCycle schedule:} Raising peak LR to $4 \times 10^{-3}$ and lengthening warmup slightly hurt validation accuracy; we reverted to the original schedule.
+   \item \textbf{Stronger augmentation:} Increasing mixup (0.2), input noise (0.055), and adding aggressive random erasing (zeroing 12\% of inputs) reduced validation accuracy; the augmentation became too destructive.
+   \item \textbf{Label smoothing / weight decay:} Increasing label smoothing to 0.10 or reducing weight decay to $8 \times 10^{-4}$ hurt performance. The combination of label smoothing 0.08 and weight decay $1.2 \times 10^{-3}$ appeared near-optimal.
+ \end{itemize}
+ 
+ \section{Theoretical Analysis (Part D)}
+ 
+ \subsection{Width vs Depth}
+ 
+ Approximate parameter counts:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Pancake (Part A): very wide single hidden layer (e.g., 784 $\rightarrow$ 2048 $\rightarrow$ 15), $\sim$1.6M parameters.
+   \item Tower (Part B): 5--6 narrow layers (e.g., 784 $\rightarrow$ 256 $\times 6 \rightarrow$ 15), $\sim$0.5--0.6M parameters.
+   \item Champion (Part C): residual MLP with hidden sizes $[896, 640, 448, 256, 128]$, $\sim$2.44M parameters.
+ \end{itemize}
+ 
+ Observed behavior:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Pancake: strong capacity but more overfitting; train accuracy very high, validation accuracy around 76--77\%.
+   \item Tower: fewer parameters, similar validation accuracy to Pancake, but slightly less overfitting.
+   \item Champion: more parameters, plus residual connections and stronger regularization; best validation accuracy around 80.3\%.
+ \end{itemize}
+ 
+ The Universal Approximation Theorem states that a single hidden layer with enough units can approximate any continuous function on a compact domain. However, it does not address:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item How many parameters are required in practice.
+   \item How easy the function is to learn with gradient descent.
+   \item How well such a network generalizes on finite, noisy data.
+ \end{itemize}
+ 
+ In practice, especially on image-like tasks:
+ 
+ \begin{enumerate}[leftmargin=*]
+   \item \textbf{Hierarchical representation:} Deep networks learn compositional features (edges $\rightarrow$ shapes $\rightarrow$ parts $\rightarrow$ objects). A single wide layer must learn all these abstractions at once, which is inefficient and harder to optimize.
+   \item \textbf{Parameter efficiency:} Depth allows re-use of features. A deep $\sim$0.55M-parameter Tower can match a wide $\sim$1.6M Pancake because each layer builds on the previous one.
+   \item \textbf{Optimization and gradient flow:} With BatchNorm and residual connections, deep networks are often easier to train; gradients propagate better and activations remain well-scaled.
+   \item \textbf{Generalization:} Our experiments show that carefully regularized deep models (the Champion) generalize better than a very wide shallow model with comparable or fewer parameters.
+ \end{enumerate}
+ 
+ Thus, although a single giant hidden layer is universal in theory, in practice a well-designed deep architecture gives better accuracy per parameter and is more trainable.
+ 
+ \subsection{Confusion Analysis}
+ 
+ Using the Champion checkpoint, we computed a confusion matrix on the validation set and inspected the most frequently confused class pairs.
+ 
+ Typical highly confused pairs include:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item \textbf{Cookie vs Donut:} Both are circular shapes, often drawn with dots or a central hole. Many doodles are ambiguous even to humans.
+   \item \textbf{Soccerball vs Basketball:} Both are circles with interior lines or patches; the distinction between hexagonal patches and curved panel lines is subtle at $28 \times 28$ resolution.
+ \end{itemize}
+ 
+Visual inspection of such doodles suggests that:
+
+\begin{itemize}[leftmargin=*]
+  \item Many misclassifications occur on sketches that are inherently ambiguous or poorly drawn.
+  \item The model's confusion often aligns with human uncertainty, indicating substantial \emph{aleatoric uncertainty} (data ambiguity).
+\end{itemize}
+
+Some misclassifications are due to model limitations (e.g., missing certain discriminative features), but for the top confused pairs, the main issue appears to be the noisy and ambiguous nature of Quick, Draw! sketches rather than insufficient model capacity.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\textwidth]{confusion_matrix.png}
+  \caption{Confusion matrix of the Champion model on the validation set. Darker cells indicate higher confusion between the corresponding true and predicted classes.}
+  \label{fig:confusion_matrix}
+\end{figure}
+ 
+ \section{Rationale, Overfitting, and Generalization (Part E)}
+ 
+ \subsection{Rationale for Final Architecture}
+ 
+ Our architecture choices evolved through experiments:
+ 
+ \begin{enumerate}[leftmargin=*]
+   \item \textbf{Pancake and Tower baselines:} The Pancake showed that simply making a single layer very wide leads to overfitting and mid-70s validation accuracy. The Tower, with much fewer parameters, reached similar performance due to learned hierarchies of features.
+   \item \textbf{Transition to MLPResidual (Champion):} We wanted depth plus good gradient flow. Residual connections enabled a deeper MLP without severe optimization issues. A configuration with hidden sizes $[896, 640, 448, 256, 128]$ used about 2.44M parameters, comfortably below the 3M limit but large enough to capture complex doodle structures.
+   \item \textbf{Tuning within constraints:} We experimented with a larger $\sim$2.9M-parameter model but observed no clear advantage. The 2.44M residual architecture with SiLU and strong regularization provided the best trade-off between accuracy and complexity.
+ \end{enumerate}
+ 
+ \subsection{Overfitting and Regularization}
+ 
+ To combat overfitting and improve generalization, we used a combination of techniques:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item \textbf{Dropout (0.42):} Applied inside residual blocks to discourage reliance on any single neuron.
+   \item \textbf{Weight decay ($1.2 \times 10^{-3}$):} Controlled weight magnitudes; reducing it to $8 \times 10^{-4}$ increased overfitting and degraded validation performance.
+   \item \textbf{Label smoothing (0.08):} Prevented the model from becoming overconfident on noisy labels; increasing it to 0.10 hurt validation accuracy.
+   \item \textbf{Mixup (0.15):} Blended pairs of examples and labels, implicitly augmenting the dataset and smoothing decision boundaries.
+   \item \textbf{Input Gaussian noise (0.04):} Made the model robust to small perturbations in doodle strokes.
+   \item \textbf{Batch normalization:} Stabilized activation scales and had a mild regularizing effect.
+   \item \textbf{OneCycleLR:} A learning-rate schedule that ramps up and then decays. A more aggressive variant did not help, so we used the original configuration.
+ \end{itemize}
+ 
+ Train/validation curves (not shown here) confirm that the final Champion has a smaller train--validation gap and smoother loss trajectory compared to earlier models.
+ 
+\subsection{Overall Comparison}
+
+Table~\ref{tab:results} summarizes the three main architectures.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Model & Params (approx.) & Epochs & Train Acc (approx.) & Best Val Acc \\
+\midrule
+Pancake  & $\sim 1.64$M & 40 & $\gtrsim 0.90$       & $0.7765$       \\
+Tower    & $\sim 0.54$M & 40 & $0.85$--$0.88$       & $0.7700$       \\
+Champion & $\sim 2.44$M & 40 & $0.91$--$0.93$       & $0.8063$       \\
+\bottomrule
+\end{tabular}
+\caption{Comparison of Pancake, Tower, and Champion models in terms of parameter count, training epochs, and approximate accuracies on the 90/10 train/validation split.}
+\label{tab:results}
+\end{table}
+
+A qualitative summary:
+ 
+ \begin{itemize}[leftmargin=*]
+   \item Pancake: $\sim$1.6M parameters, $\sim$76--77\% validation accuracy, relatively high overfitting.
+   \item Tower: $\sim$0.55M parameters, $\sim$75--76\% validation accuracy, less overfitting.
+   \item Champion: $\sim$2.44M parameters, $\sim$80.3\% validation accuracy, best overall performance and good use of the 3M budget.
+ \end{itemize}
+ 
+ \section{Conclusion}
+ 
+ We investigated the Quick, Draw! classification task under strict MLP, parameter, and epoch constraints. Starting from Pancake and Tower architectures, we empirically confirmed the benefits of depth and hierarchical feature learning over pure width. We then designed a residual MLP Champion with SiLU activations, tuned dropout, label smoothing, weight decay, and moderate data augmentation (mixup and input noise). This Champion achieves around 80.3\% validation accuracy, outperforming both Pancake and Tower while remaining within the 3M-parameter and 40-epoch limits.
+ 
+ Ablation studies showed that SiLU, dropout 0.42, label smoothing 0.08, weight decay $1.2 \times 10^{-3}$, and OneCycleLR with peak learning rate $3 \times 10^{-3}$ form a robust configuration. Confusion analysis suggests that remaining errors are often due to inherent ambiguity in Quick, Draw! sketches rather than purely model limitations. Overall, the project illustrates how careful architectural design and regularization can significantly improve generalization, even for MLPs on vision problems.
+ 
+ \end{document}
+ 
